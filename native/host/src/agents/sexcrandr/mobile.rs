@@ -50,7 +50,9 @@ fn options(p: &Value, hdris: &[&str]) -> Result<Value> {
     };
     let args = json!({"pcb": p["pcb"].as_str().context("Missing board")?,
         "mode": mode, "shot": shot, "ortho": p["ortho"] == true, "hdri": hdri, "width": width, "height": height,
-        "samples": if mode == "deferred" { 1 } else { 32 }});
+        "samples": if mode == "deferred" { 1 } else { 32 },
+        // A pane or phone capture shows the whole board: no focal plane blurring the rest.
+        "dof": false});
     validate("render", &args)?;
     Ok(args)
 }
@@ -261,6 +263,7 @@ mod tests {
         assert_eq!(a["width"], 2560);
         assert_eq!(a["samples"], 1);
         assert_eq!(a["ortho"], false);
+        assert_eq!(a["dof"], false, "captures keep the whole board sharp");
         p["ortho"] = json!(true);
         assert_eq!(options(&p, &[""]).unwrap()["ortho"], true);
         assert!(a.get("out").is_none() && a.get("force_prepare").is_none());

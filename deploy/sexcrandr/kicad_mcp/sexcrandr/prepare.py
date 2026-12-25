@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -94,6 +95,83 @@ def _compute_digest(
     h.update(json.dumps(style_override, sort_keys=True).encode())
     h.update(source_fingerprint(pcb_path)[0])
     return h.hexdigest()[:16]
+
+
+COMPONENTS_CACHE_VERSION = 1
+COMPONENTS_CACHE_KEEP = 4
+
+
+def _components_key(ast: list[Any], pcb_path: Path, kicad_cli: str, include_dnp: bool) -> str:
+    """Hash what KiCad's component GLB export reads: footprints, stackup, models, project and KiCad itself.
+
+    Routing, zones, silkscreen and drawings are not in it, so an edit to those reuses the export.
+    """
+    h = hashlib.sha256(f"components:{COMPONENTS_CACHE_VERSION}|dnp:{include_dnp}".encode())
+    cli = Path(kicad_cli)
+    try:
+        st = cli.stat()
+        h.update(f"|cli:{cli.resolve()}:{st.st_size}:{st.st_mtime_ns}".encode())
+    except OSError:
+        h.update(f"|cli:{kicad_cli}".encode())
+    for tag in ("general", "setup"):
+        node = sexpr.first(ast, tag)
+        if node is not None:
+            h.update(sexpr.dump(node).encode())
+    for fp in sexpr.find(ast, "footprint"):
+        h.update(sexpr.dump(fp).encode())
+    pro = pcb_path.with_suffix(".kicad_pro")
+    if pro.is_file():
+        h.update(pro.read_bytes())
+    for path in sorted(model_paths(pcb_path, pcb_path.read_bytes())):
+        if path.is_file():
+            with path.open("rb") as source:
+                h.update(os.fsencode(path))
+                h.update(hashlib.file_digest(source, "sha256").digest())
+    return h.hexdigest()[:20]
+
+
+def _assembly_key(comp_key: str, board_meta: dict[str, Any], fallback_models: bool,
+                  assembly_realism: bool, material_overrides: Any) -> str:
+    """The finished components.glb: the parts' key, the board's surfaces, the options and this package's code."""
+    h = hashlib.sha256(f"assembly:{COMPONENTS_CACHE_VERSION}|{comp_key}".encode())
+    h.update(json.dumps([board_meta["y_bot_mm"], board_meta["y_top_mm"], fallback_models,
+                         assembly_realism, material_overrides], sort_keys=True, default=str).encode())
+    root = Path(__file__).resolve().parent.parent
+    for src in sorted(root.rglob("*.py")):
+        h.update(os.fsencode(src.relative_to(root)))
+        h.update(src.read_bytes())
+    return h.hexdigest()[:20]
+
+
+def _cache_get(cache_dir: Path, name: str) -> tuple[Path, dict[str, Any]] | None:
+    glb, meta = cache_dir / f"{name}.glb", cache_dir / f"{name}.json"
+    try:
+        info = json.loads(meta.read_text())
+        if not isinstance(info, dict):
+            return None
+        with glb.open("rb") as fh:
+            if fh.read(4) != b"glTF":
+                return None
+        os.utime(glb)
+    except (OSError, ValueError):
+        return None
+    return glb, info
+
+
+def _cache_put(cache_dir: Path, name: str, src: Path, info: dict[str, Any], kind: str) -> None:
+    """Keep the newest COMPONENTS_CACHE_KEEP entries of this kind ("raw" or "asm")."""
+    try:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        tmp = cache_dir / f".{name}.{os.getpid()}.tmp"
+        shutil.copyfile(src, tmp)
+        (cache_dir / f"{name}.json").write_text(json.dumps(info))
+        os.replace(tmp, cache_dir / f"{name}.glb")
+        kept = sorted(cache_dir.glob(f"{kind}-*.glb"), key=lambda p: p.stat().st_mtime, reverse=True)
+        for old in kept[COMPONENTS_CACHE_KEEP:]:
+            old.unlink(missing_ok=True)
+            old.with_suffix(".json").unlink(missing_ok=True)
+    except OSError:
+        pass  # a cache that cannot be written only costs the next export
 
 
 def source_fingerprint(pcb_path: Path) -> tuple[bytes, set[Path]]:
@@ -314,7 +392,18 @@ def prepare_scene(
                         stderr=getattr(proc, "stderr", None),
                     )
                 _write_empty_glb(raw_comp_glb)
+        comp_cache = scene_dir.parent / "components"
+        comp_key = _components_key(ast, pcb_path, kicad_cli, include_dnp)
+
         def export_components() -> bool:
+            if hit := _cache_get(comp_cache, f"raw-{comp_key}"):
+                shutil.copyfile(hit[0], raw_comp_glb)
+                return bool(hit[1].get("wrl_safe"))
+            wrl_safe = _export_components_uncached()
+            _cache_put(comp_cache, f"raw-{comp_key}", raw_comp_glb, {"wrl_safe": wrl_safe}, "raw")
+            return wrl_safe
+
+        def _export_components_uncached() -> bool:
             has_wrl = wrl_mod.has_unresolved_wrl_models(ast, pcb_path)
             if not (has_wrl and _kicad_cli_has_wrl_crash(kicad_cli)):
                 try:
@@ -351,7 +440,10 @@ def prepare_scene(
 
         _emit_stage(2, 5, "Exporting 3D components & procedural fallbacks...")
 
-        if assembly.result():
+        asm_key = _assembly_key(comp_key, board_meta, fallback_models, assembly_realism, material_overrides)
+        asm_hit = _cache_get(comp_cache, f"asm-{asm_key}")
+        wrl_safe = assembly.result()
+        if wrl_safe and not asm_hit:
             wrl_mod.append_wrl_models_to_glb(
                 raw_comp_glb,
                 ast,
@@ -369,14 +461,18 @@ def prepare_scene(
                 fp = [*fp, at]
             footprints.append(fp)
         components = extract_components_metadata(footprints)
-        fallback_meta = fallback_mod.augment_raw_components_glb(
-            raw_comp_glb,
-            ast,
-            board_meta["y_bot_mm"],
-            board_meta["y_top_mm"],
-            include_dnp=include_dnp,
-            enabled=fallback_models,
-        )
+        if asm_hit:
+            shutil.copyfile(asm_hit[0], comp_glb)
+            fallback_meta = asm_hit[1]["fallback_meta"]
+        else:
+            fallback_meta = fallback_mod.augment_raw_components_glb(
+                raw_comp_glb,
+                ast,
+                board_meta["y_bot_mm"],
+                board_meta["y_top_mm"],
+                include_dnp=include_dnp,
+                enabled=fallback_models,
+            )
         solder = workers.submit(
             solder_mod.generate_solder_glb,
             pcb_ast=ast,
@@ -387,15 +483,20 @@ def prepare_scene(
             populated_refs=set(fallback_meta["populated_refs"]),
         )
 
-        upgraded_mats = glb_mod.upgrade_components_glb(
-            raw_comp_glb,
-            comp_glb,
-            components=_assembly_metadata(footprints, components),
-            assembly_realism=assembly_realism,
-            material_overrides=fallback_mod.finish_overrides(
-                fallback_meta, components, material_overrides
-            ),
-        )
+        if asm_hit:
+            upgraded_mats = asm_hit[1]["upgraded_mats"]
+        else:
+            upgraded_mats = glb_mod.upgrade_components_glb(
+                raw_comp_glb,
+                comp_glb,
+                components=_assembly_metadata(footprints, components),
+                assembly_realism=assembly_realism,
+                material_overrides=fallback_mod.finish_overrides(
+                    fallback_meta, components, material_overrides
+                ),
+            )
+            _cache_put(comp_cache, f"asm-{asm_key}", comp_glb,
+                       {"fallback_meta": fallback_meta, "upgraded_mats": upgraded_mats}, "asm")
         raw_board_glb.unlink(missing_ok=True)
         raw_comp_glb.unlink(missing_ok=True)
 
